@@ -30,7 +30,7 @@ class TelemetryRecord(Base):
     session_id = Column(Integer, ForeignKey("gait_sessions.id"))
     timestamp = Column(Float)
     
-    # La columna mágica JSONB para guardar la telemetría del ESP32 a 30Hz
+    # La columna JSONB para guardar la telemetría del ESP32 a 30Hz
     sensor_data = Column(JSONB)
 
     session = relationship("GaitSession", back_populates="telemetry_data")
