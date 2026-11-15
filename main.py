@@ -2,17 +2,16 @@ import json
 import models
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from database import engine, Base
+from database import engine, Base, SessionLocal
 
 app = FastAPI(title="Gait Biofeedback API")
 
-# Esto le dice al servidor que construya la base de datos si no existe
 @app.on_event("startup")
 async def startup():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        print("Tablas de la base de datos verificadas/creadas con éxito.")
 
-# Habilitamos CORS para evitar bloqueos cuando conectemos el dashboard web
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -21,7 +20,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Gestor de conexiones: permite tener conectados al ESP32, la app móvil y el dashboard web al mismo tiempo
 class ConnectionManager:
     def __init__(self):
         self.active_connections: list[WebSocket] = []
@@ -37,7 +35,6 @@ class ConnectionManager:
             print(f"Dispositivo desconectado. Total: {len(self.active_connections)}")
 
     async def broadcast(self, message: str):
-        # Envía el mensaje a todos los dispositivos conectados simultáneamente
         for connection in self.active_connections:
             try:
                 await connection.send_text(message)
@@ -46,22 +43,34 @@ class ConnectionManager:
 
 manager = ConnectionManager()
 
-# Este es el "enchufe" al que se conectarán tanto el hardware como la app
 @app.websocket("/ws/telemetry")
 async def websocket_telemetry(websocket: WebSocket):
     await manager.connect(websocket)
     try:
         while True:
-            # 1. El servidor espera recibir un texto (JSON) desde el ESP32
+            # 1. Recibe el texto del ESP32
             data = await websocket.receive_text()
             
-            # 2. Apenas lo recibe, lo dispara (broadcast) a la app de Flutter
+            # 2. Retransmite a la app móvil de Flutter
             await manager.broadcast(data)
             
+            # 3. Guarda silenciosamente en PostgreSQL (RF7)
+            try:
+                payload = json.loads(data)
+                async with SessionLocal() as db_session:
+                    nuevo_registro = models.TelemetryRecord(
+                        session_id=1,  # ID de sesión fijo para la fase de prototipo
+                        timestamp=payload.get("timestamp", 0.0),
+                        sensor_data=payload.get("data", {})
+                    )
+                    db_session.add(nuevo_registro)
+                    await db_session.commit()
+            except Exception as e:
+                print(f"Error guardando en BD: {e}")
+                
     except WebSocketDisconnect:
         manager.disconnect(websocket)
 
-# Ruta base para comprobar desde el navegador que el servidor está encendido
 @app.get("/")
 def read_root():
     return {"status": "Backend Gait Biofeedback Operativo", "websocket_route": "/ws/telemetry"}
