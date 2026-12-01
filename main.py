@@ -1,5 +1,6 @@
 import json
 import re
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -199,7 +200,7 @@ async def _asegurar_sesion(
         db_session.add(paciente)
         await db_session.flush()
 
-    # 2. Asegura que exista la sesión asociada a ese paciente
+    # 2. Si viene un session_id explícito, lo busca o crea
     if session_id is not None:
         res_session = await db_session.execute(
             select(models.GaitSession).where(models.GaitSession.id == session_id)
@@ -213,6 +214,19 @@ async def _asegurar_sesion(
             db_session.add(sesion)
             await db_session.flush()
         return sesion.id
+
+    # 3. Reutiliza la sesión más reciente del paciente si se creó hace menos de 5 minutos
+    res_ultima = await db_session.execute(
+        select(models.GaitSession)
+        .where(models.GaitSession.patient_id == paciente.id)
+        .order_by(models.GaitSession.id.desc())
+        .limit(1)
+    )
+    ultima_sesion = res_ultima.scalar_one_or_none()
+    if ultima_sesion is not None and getattr(ultima_sesion, "start_time", None) is not None:
+        ahora = datetime.now(ultima_sesion.start_time.tzinfo or timezone.utc)
+        if ahora - ultima_sesion.start_time <= timedelta(minutes=5):
+            return ultima_sesion.id
 
     sesion = models.GaitSession(patient_id=paciente.id)
     db_session.add(sesion)
@@ -231,7 +245,7 @@ async def websocket_telemetry(websocket: WebSocket):
             # 2. Retransmite a la app móvil / web de Flutter
             await manager.broadcast(data)
 
-            # 3. Guarda silenciosamente en PostgreSQL evitando ForeignKeyViolationError
+            # 3. Guarda silenciosamente en PostgreSQL evitando sesiones duplicadas por trama
             try:
                 payload = json.loads(data)
                 raw_session_id = payload.get("session_id")
@@ -267,6 +281,7 @@ def read_root():
         "websocket_route": "/ws/telemetry",
     }
 
+
 @app.get("/sessions/history")
 async def get_sessions_history():
     async with SessionLocal() as db_session:
@@ -274,10 +289,33 @@ async def get_sessions_history():
             select(models.GaitSession, models.Patient)
             .join(models.Patient, models.GaitSession.patient_id == models.Patient.id)
             .order_by(models.GaitSession.id.desc())
+            .limit(50)
         )
         rows = result.all()
         sessions_data = []
+
         for sesion, paciente in rows:
+            res_records = await db_session.execute(
+                select(models.TelemetryRecord).where(
+                    models.TelemetryRecord.session_id == sesion.id
+                )
+            )
+            records = res_records.scalars().all()
+            total_muestras = len(records)
+            segundos = max(1, round(total_muestras / 30)) if total_muestras > 0 else 0
+            duracion_txt = (
+                f"{segundos} s" if segundos < 60 else f"{max(1, round(segundos / 60))} min"
+            )
+
+            alertas_count = 0
+            for rec in records:
+                s_data = rec.sensor_data or {}
+                fsr_heel = float(s_data.get("fsr_heel", 1800) or 1800)
+                fsr_meta = float(s_data.get("fsr_metatarsal", 1600) or 1600)
+                knee = float(s_data.get("knee_flexion", 1500) or 1500)
+                if (fsr_heel < 300 and fsr_meta > 2000) or knee > 2400:
+                    alertas_count += 1
+
             sessions_data.append(
                 {
                     "id": sesion.id,
@@ -288,8 +326,8 @@ async def get_sessions_history():
                     ),
                     "paciente": paciente.name,
                     "patologia": paciente.pathology,
-                    "duracion": "15 min",
-                    "alertas": 0,
+                    "duracion": duracion_txt,
+                    "alertas": alertas_count,
                 }
             )
         return {"sessions": sessions_data}
