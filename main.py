@@ -1,11 +1,42 @@
 import json
-from sqlalchemy import select
-import models
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
-from database import engine, Base, SessionLocal
+import re
+from typing import Optional
 
-app = FastAPI(title="Gait Biofeedback API")
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from sqlalchemy import select
+
+import models
+from database import Base, SessionLocal, engine
+
+app = FastAPI(title="Aplomo API")
+
+
+def normalize_rut(raw_rut: str) -> str:
+    """
+    Normaliza el RUT:
+    - Quita puntos, guiones y espacios
+    - Convierte a mayúscula
+    - Reemplaza 'K' por '0'
+    """
+    cleaned = re.sub(r"[^0-9kK]", "", raw_rut or "").upper()
+    return cleaned.replace("K", "0")
+
+
+class PatientRegisterRequest(BaseModel):
+    rut: str
+    name: str
+    contact: Optional[str] = None
+    pathology: Optional[str] = "Paciente sano"
+
+
+class PatientLoginRequest(BaseModel):
+    rut: str
+
+
+class PathologyUpdateRequest(BaseModel):
+    pathology: str
 
 
 @app.on_event("startup")
@@ -49,33 +80,144 @@ class ConnectionManager:
 manager = ConnectionManager()
 
 
-async def _asegurar_sesion(db_session, session_id: int, patient_id: int = 1):
-    # 1. Asegura que exista el paciente base
-    res_patient = await db_session.execute(
-        select(models.Patient).where(models.Patient.id == patient_id)
+def _serialize_patient(paciente: models.Patient) -> dict:
+    return {
+        "id": paciente.id,
+        "rut": paciente.rut,
+        "name": paciente.name,
+        "contact": paciente.contact,
+        "pathology": paciente.pathology,
+    }
+
+
+@app.post("/patients/register")
+async def register_patient(body: PatientRegisterRequest):
+    rut_norm = normalize_rut(body.rut)
+    if not rut_norm:
+        raise HTTPException(status_code=400, detail="RUT inválido.")
+    if not body.name.strip():
+        raise HTTPException(status_code=400, detail="El nombre es obligatorio.")
+
+    contacto_limpio = body.contact.strip() if body.contact and body.contact.strip() else None
+    patologia_limpia = (
+        body.pathology.strip() if body.pathology and body.pathology.strip() else "Paciente sano"
     )
-    paciente = res_patient.scalar_one_or_none()
+
+    async with SessionLocal() as db_session:
+        res = await db_session.execute(
+            select(models.Patient).where(models.Patient.rut == rut_norm)
+        )
+        existente = res.scalar_one_or_none()
+        if existente is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="Ese RUT ya está registrado. Intenta iniciar sesión con tu RUT.",
+            )
+
+        nuevo_paciente = models.Patient(
+            rut=rut_norm,
+            name=body.name.strip(),
+            contact=contacto_limpio,
+            pathology=patologia_limpia,
+        )
+        db_session.add(nuevo_paciente)
+        await db_session.commit()
+        await db_session.refresh(nuevo_paciente)
+        return {"patient": _serialize_patient(nuevo_paciente)}
+
+
+@app.post("/patients/login")
+async def login_patient(body: PatientLoginRequest):
+    rut_norm = normalize_rut(body.rut)
+    if not rut_norm:
+        raise HTTPException(status_code=400, detail="RUT inválido.")
+
+    async with SessionLocal() as db_session:
+        res = await db_session.execute(
+            select(models.Patient).where(models.Patient.rut == rut_norm)
+        )
+        paciente = res.scalar_one_or_none()
+        if paciente is None:
+            raise HTTPException(
+                status_code=404,
+                detail="No existe un paciente registrado con ese RUT.",
+            )
+        return {"patient": _serialize_patient(paciente)}
+
+
+@app.patch("/patients/{rut}/pathology")
+async def update_patient_pathology(rut: str, body: PathologyUpdateRequest):
+    rut_norm = normalize_rut(rut)
+    nueva_patologia = body.pathology.strip()
+    if not nueva_patologia:
+        raise HTTPException(status_code=400, detail="La patología no puede estar vacía.")
+
+    async with SessionLocal() as db_session:
+        res = await db_session.execute(
+            select(models.Patient).where(models.Patient.rut == rut_norm)
+        )
+        paciente = res.scalar_one_or_none()
+        if paciente is None:
+            raise HTTPException(status_code=404, detail="Paciente no encontrado.")
+
+        paciente.pathology = nueva_patologia
+        await db_session.commit()
+        await db_session.refresh(paciente)
+        return {"patient": _serialize_patient(paciente)}
+
+
+async def _asegurar_sesion(
+    db_session,
+    session_id: Optional[int] = None,
+    patient_id: int = 1,
+    rut: Optional[str] = None,
+) -> int:
+    # 1. Busca por RUT normalizado si viene en el payload; si no, busca o crea por patient_id
+    paciente = None
+    if rut:
+        rut_norm = normalize_rut(rut)
+        if rut_norm:
+            res_rut = await db_session.execute(
+                select(models.Patient).where(models.Patient.rut == rut_norm)
+            )
+            paciente = res_rut.scalar_one_or_none()
+
+    if paciente is None:
+        res_patient = await db_session.execute(
+            select(models.Patient).where(models.Patient.id == patient_id)
+        )
+        paciente = res_patient.scalar_one_or_none()
+
     if paciente is None:
         paciente = models.Patient(
             id=patient_id,
+            rut=f"TEMP{patient_id}",
             name=f"Paciente {patient_id}",
-            pathology="Sano",
+            contact=None,
+            pathology="Paciente sano",
         )
         db_session.add(paciente)
         await db_session.flush()
 
-    # 2. Asegura que exista la sesión asociada
-    res_session = await db_session.execute(
-        select(models.GaitSession).where(models.GaitSession.id == session_id)
-    )
-    sesion = res_session.scalar_one_or_none()
-    if sesion is None:
-        sesion = models.GaitSession(
-            id=session_id,
-            patient_id=paciente.id,
+    # 2. Asegura que exista la sesión asociada a ese paciente
+    if session_id is not None:
+        res_session = await db_session.execute(
+            select(models.GaitSession).where(models.GaitSession.id == session_id)
         )
-        db_session.add(sesion)
-        await db_session.flush()
+        sesion = res_session.scalar_one_or_none()
+        if sesion is None:
+            sesion = models.GaitSession(
+                id=session_id,
+                patient_id=paciente.id,
+            )
+            db_session.add(sesion)
+            await db_session.flush()
+        return sesion.id
+
+    sesion = models.GaitSession(patient_id=paciente.id)
+    db_session.add(sesion)
+    await db_session.flush()
+    return sesion.id
 
 
 @app.websocket("/ws/telemetry")
@@ -89,18 +231,23 @@ async def websocket_telemetry(websocket: WebSocket):
             # 2. Retransmite a la app móvil / web de Flutter
             await manager.broadcast(data)
 
-            # 3. Guarda silenciosamente en PostgreSQL (RF7)
+            # 3. Guarda silenciosamente en PostgreSQL evitando ForeignKeyViolationError
             try:
                 payload = json.loads(data)
-                session_id = int(payload.get("session_id", 1))
+                raw_session_id = payload.get("session_id")
+                session_id = int(raw_session_id) if raw_session_id is not None else None
                 patient_id = int(payload.get("patient_id", 1))
+                rut = payload.get("rut")
 
                 async with SessionLocal() as db_session:
-                    await _asegurar_sesion(
-                        db_session, session_id=session_id, patient_id=patient_id
+                    resolved_session_id = await _asegurar_sesion(
+                        db_session,
+                        session_id=session_id,
+                        patient_id=patient_id,
+                        rut=rut,
                     )
                     nuevo_registro = models.TelemetryRecord(
-                        session_id=session_id,
+                        session_id=resolved_session_id,
                         timestamp=float(payload.get("timestamp", 0.0)),
                         sensor_data=payload.get("data", {}),
                     )
@@ -116,6 +263,6 @@ async def websocket_telemetry(websocket: WebSocket):
 @app.get("/")
 def read_root():
     return {
-        "status": "Backend Gait Biofeedback Operativo",
+        "status": "Backend Aplomo Operativo",
         "websocket_route": "/ws/telemetry",
     }
