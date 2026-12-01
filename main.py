@@ -266,3 +266,30 @@ def read_root():
         "status": "Backend Aplomo Operativo",
         "websocket_route": "/ws/telemetry",
     }
+
+@app.get("/sessions/history")
+async def get_sessions_history():
+    async with SessionLocal() as db_session:
+        result = await db_session.execute(
+            select(models.GaitSession, models.Patient)
+            .join(models.Patient, models.GaitSession.patient_id == models.Patient.id)
+            .order_by(models.GaitSession.id.desc())
+        )
+        rows = result.all()
+        sessions_data = []
+        for sesion, paciente in rows:
+            sessions_data.append(
+                {
+                    "id": sesion.id,
+                    "fecha": (
+                        sesion.start_time.strftime("%Y-%m-%d")
+                        if getattr(sesion, "start_time", None)
+                        else "Hoy"
+                    ),
+                    "paciente": paciente.name,
+                    "patologia": paciente.pathology,
+                    "duracion": "15 min",
+                    "alertas": 0,
+                }
+            )
+        return {"sessions": sessions_data}
