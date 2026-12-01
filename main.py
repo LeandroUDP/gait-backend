@@ -281,7 +281,6 @@ def read_root():
         "websocket_route": "/ws/telemetry",
     }
 
-
 @app.get("/sessions/history")
 async def get_sessions_history():
     async with SessionLocal() as db_session:
@@ -289,10 +288,12 @@ async def get_sessions_history():
             select(models.GaitSession, models.Patient)
             .join(models.Patient, models.GaitSession.patient_id == models.Patient.id)
             .order_by(models.GaitSession.id.desc())
-            .limit(50)
+            .limit(100)
         )
         rows = result.all()
-        sessions_data = []
+
+        # Agrupa por paciente para no repetir filas idénticas del mismo paciente en pruebas
+        agrupado_por_paciente: dict[int, dict] = {}
 
         for sesion, paciente in rows:
             res_records = await db_session.execute(
@@ -302,10 +303,6 @@ async def get_sessions_history():
             )
             records = res_records.scalars().all()
             total_muestras = len(records)
-            segundos = max(1, round(total_muestras / 30)) if total_muestras > 0 else 0
-            duracion_txt = (
-                f"{segundos} s" if segundos < 60 else f"{max(1, round(segundos / 60))} min"
-            )
 
             alertas_count = 0
             for rec in records:
@@ -316,18 +313,40 @@ async def get_sessions_history():
                 if (fsr_heel < 300 and fsr_meta > 2000) or knee > 2400:
                     alertas_count += 1
 
-            sessions_data.append(
-                {
+            fecha_txt = (
+                sesion.start_time.strftime("%Y-%m-%d")
+                if getattr(sesion, "start_time", None)
+                else "Hoy"
+            )
+
+            if paciente.id not in agrupado_por_paciente:
+                agrupado_por_paciente[paciente.id] = {
                     "id": sesion.id,
-                    "fecha": (
-                        sesion.start_time.strftime("%Y-%m-%d")
-                        if getattr(sesion, "start_time", None)
-                        else "Hoy"
-                    ),
+                    "fecha": fecha_txt,
                     "paciente": paciente.name,
                     "patologia": paciente.pathology,
-                    "duracion": duracion_txt,
+                    "muestras": total_muestras,
                     "alertas": alertas_count,
                 }
+            else:
+                agrupado_por_paciente[paciente.id]["muestras"] += total_muestras
+                agrupado_por_paciente[paciente.id]["alertas"] += alertas_count
+
+        sessions_data = []
+        for item in agrupado_por_paciente.values():
+            segundos = max(1, round(item["muestras"] / 30)) if item["muestras"] > 0 else 0
+            duracion_txt = (
+                f"{segundos} s" if segundos < 60 else f"{max(1, round(segundos / 60))} min"
             )
+            sessions_data.append(
+                {
+                    "id": item["id"],
+                    "fecha": item["fecha"],
+                    "paciente": item["paciente"],
+                    "patologia": item["patologia"],
+                    "duracion": duracion_txt,
+                    "alertas": item["alertas"],
+                }
+            )
+
         return {"sessions": sessions_data}
