@@ -6,7 +6,7 @@ from typing import Optional
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import Column, ForeignKey, Integer, String, UniqueConstraint, select
 
 import models
 from database import Base, SessionLocal, engine
@@ -20,6 +20,17 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+class PatientThreshold(Base):
+    __tablename__ = "patient_thresholds"
+    __table_args__ = (UniqueConstraint("rut", name="uq_patient_thresholds_rut"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    rut = Column(String, ForeignKey("patients.rut"), nullable=False, index=True)
+    knee_flexion = Column(Integer, nullable=False, default=2500)
+    fsr_heel = Column(Integer, nullable=False, default=1500)
+    fsr_metatarsal = Column(Integer, nullable=False, default=1500)
 
 
 def normalize_rut(raw: Optional[str]) -> str:
@@ -90,6 +101,13 @@ class PathologyUpdateRequest(BaseModel):
     pathology: str
 
 
+class ThresholdUpdateRequest(BaseModel):
+    rut: Optional[str] = None
+    knee_flexion: int
+    fsr_heel: int
+    fsr_metatarsal: int
+
+
 @app.on_event("startup")
 async def startup():
     async with engine.begin() as conn:
@@ -103,6 +121,27 @@ def read_root():
         "status": "Backend Gait Biofeedback Operativo",
         "websocket_route": "/ws/telemetry",
     }
+
+
+@app.get("/patients")
+async def list_patients():
+    async with SessionLocal() as db_session:
+        res = await db_session.execute(
+            select(models.Patient).order_by(models.Patient.id.asc())
+        )
+        pacientes = res.scalars().all()
+        return {
+            "patients": [
+                {
+                    "id": p.id,
+                    "rut": p.rut,
+                    "name": p.name,
+                    "contact": p.contact,
+                    "pathology": p.pathology,
+                }
+                for p in pacientes
+            ]
+        }
 
 
 @app.post("/patients/login")
@@ -194,6 +233,93 @@ async def update_patient_pathology(rut: str, payload: PathologyUpdateRequest):
                 "contact": paciente.contact,
                 "pathology": paciente.pathology,
             }
+        }
+
+
+@app.get("/patients/{rut}/thresholds")
+async def get_patient_thresholds(rut: str):
+    rut_norm = normalize_rut(rut)
+    if not rut_norm:
+        raise HTTPException(status_code=400, detail="RUT inválido.")
+
+    async with SessionLocal() as db_session:
+        res = await db_session.execute(
+            select(PatientThreshold).where(PatientThreshold.rut == rut_norm)
+        )
+        registro = res.scalar_one_or_none()
+        if registro is None:
+            return {
+                "rut": rut_norm,
+                "thresholds": {
+                    "knee_flexion": 2500,
+                    "fsr_heel": 1500,
+                    "fsr_metatarsal": 1500,
+                },
+            }
+
+        return {
+            "rut": rut_norm,
+            "thresholds": {
+                "knee_flexion": registro.knee_flexion,
+                "fsr_heel": registro.fsr_heel,
+                "fsr_metatarsal": registro.fsr_metatarsal,
+            },
+        }
+
+
+@app.put("/patients/{rut}/thresholds")
+async def save_patient_thresholds(rut: str, payload: ThresholdUpdateRequest):
+    rut_norm = normalize_rut(rut or payload.rut)
+    if not rut_norm:
+        raise HTTPException(status_code=400, detail="RUT inválido.")
+
+    knee = max(0, min(4095, int(payload.knee_flexion)))
+    heel = max(0, min(4095, int(payload.fsr_heel)))
+    meta = max(0, min(4095, int(payload.fsr_metatarsal)))
+
+    async with SessionLocal() as db_session:
+        res_p = await db_session.execute(
+            select(models.Patient).where(models.Patient.rut == rut_norm)
+        )
+        paciente = res_p.scalar_one_or_none()
+        if paciente is None:
+            paciente = models.Patient(
+                rut=rut_norm,
+                name=f"Usuario {rut_norm}",
+                contact=None,
+                pathology="Paciente sano",
+            )
+            db_session.add(paciente)
+            await db_session.flush()
+
+        res_t = await db_session.execute(
+            select(PatientThreshold).where(PatientThreshold.rut == rut_norm)
+        )
+        registro = res_t.scalar_one_or_none()
+        if registro is None:
+            registro = PatientThreshold(
+                rut=rut_norm,
+                knee_flexion=knee,
+                fsr_heel=heel,
+                fsr_metatarsal=meta,
+            )
+            db_session.add(registro)
+        else:
+            registro.knee_flexion = knee
+            registro.fsr_heel = heel
+            registro.fsr_metatarsal = meta
+
+        await db_session.commit()
+        await db_session.refresh(registro)
+
+        return {
+            "status": "ok",
+            "rut": rut_norm,
+            "thresholds": {
+                "knee_flexion": registro.knee_flexion,
+                "fsr_heel": registro.fsr_heel,
+                "fsr_metatarsal": registro.fsr_metatarsal,
+            },
         }
 
 
